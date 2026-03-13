@@ -1,0 +1,32 @@
+# Build artifacts
+ocr_locate
+*.o
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# macOS
+.DS_Store
+._*
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Test outputs
+output-*.jpg
+output-*.png
+*.report.json
