@@ -32,7 +32,7 @@ This means the replacement preserves:
 ## Requirements
 
 - **macOS** (for the OCR locator — uses Apple Vision Framework)
-- **Python 3.9+** with `pillow` and `numpy`
+- **Python 3.11+** with `pillow` (>= 13.0.0) and `numpy` (>= 1.22); see `requirements.txt`
 - **Swift compiler** (pre-installed on macOS with Xcode CLI Tools)
 
 ## Installation
