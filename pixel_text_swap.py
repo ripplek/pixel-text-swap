@@ -24,11 +24,13 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
+from itertools import combinations
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageOps
 
 __version__ = "1.0.0"
 
@@ -166,9 +168,6 @@ def segment_digit_columns(region_rgb: np.ndarray, n: int, bg_thresh: float = 18.
 
     if len(spans) == n:
         return spans
-    if len(spans) > n:
-        spans = sorted(spans, key=lambda s: (s[1] - s[0]), reverse=True)[:n]
-        return sorted(spans, key=lambda s: s[0])
     return []
 
 
@@ -190,45 +189,46 @@ def equal_split_spans(total_width: int, n: int) -> List[Tuple[int, int]]:
 # Glyph blitting
 # ---------------------------------------------------------------------------
 
-def blit_glyph(src_rgb: np.ndarray, dst_rgb: np.ndarray, thresh: float = 18.0) -> np.ndarray:
-    """Overlay source glyph ink onto destination, aligning by centroid.
+@dataclasses.dataclass
+class Glyph:
+    pixels: np.ndarray
+    mask: np.ndarray
+    top: int
 
-    Handles ±1-2px width differences from rounding without resizing.
-    """
-    out = dst_rgb.copy()
-    sm = _ink_mask(src_rgb, thresh=thresh)
-    dm = _ink_mask(dst_rgb, thresh=thresh)
+    @property
+    def width(self):
+        return self.mask.shape[1]
 
-    if not sm.any():
-        return out
 
-    sy, sx = np.where(sm)
-    sx0, sx1 = int(sx.min()), int(sx.max()) + 1
-    sy0, sy1 = int(sy.min()), int(sy.max()) + 1
+def extract(patch, mask, ch):
+    ys, xs = np.where(mask)
+    if not xs.size:
+        raise SystemExit(f"No ink for {ch!r}; check the sample or segmentation.")
+    box = np.s_[ys.min():ys.max()+1, xs.min():xs.max()+1]
+    return Glyph(patch[box], mask[box], int(ys.min()))
 
-    if dm.any():
-        dy, dx = np.where(dm)
-        dx0, dx1 = int(dx.min()), int(dx.max()) + 1
-        dy0, dy1 = int(dy.min()), int(dy.max()) + 1
-    else:
-        dx0, dx1 = 0, dst_rgb.shape[1]
-        dy0, dy1 = 0, dst_rgb.shape[0]
 
-    tx = int(round((dx0 + dx1) / 2.0 - (sx0 + sx1) / 2.0))
-    ty = int(round((dy0 + dy1) / 2.0 - (sy0 + sy1) / 2.0))
-
-    # Erase old destination ink
-    bg_dst = _median_border_rgb(dst_rgb, border=2).astype(np.uint8)
-    out[dm] = bg_dst
-
-    # Paste source ink at translated position
-    H, W = dst_rgb.shape[:2]
-    ysp = sy + ty
-    xsp = sx + tx
-    inside = (xsp >= 0) & (xsp < W) & (ysp >= 0) & (ysp < H)
-
-    out[ysp[inside], xsp[inside], :] = src_rgb[sy[inside], sx[inside], :]
-    return out
+def verify_saved(path, box, expected):
+    with Image.open(path) as saved:
+        crop = saved.crop((box.x, box.y, box.x2, box.y2)).convert("RGB")
+    with tempfile.TemporaryDirectory() as tmp:
+        name = Path(tmp) / "crop.png"
+        border = tuple(int(v) for v in _median_border_rgb(np.array(crop)))
+        crop = ImageOps.expand(crop, max(2, crop.height // 10), fill=border)
+        crop.resize((crop.width * 3, crop.height * 3)).save(name)
+        readings = {}
+        for mode in ("7", "13"):
+            try:
+                result = subprocess.run(["tesseract", str(name), "stdout", "--psm", mode,
+                                         "-c", "tessedit_char_whitelist=" + "".join(sorted(ALLOWED_CHARS))],
+                                        capture_output=True, text=True, timeout=30)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                raise SystemExit(f"OCR verification failed: {exc}")
+            if result.returncode:
+                raise SystemExit(f"OCR verification failed: {result.stderr.strip()}")
+            readings[mode] = result.stdout.rstrip("\r\n")
+    return {"expected": expected, "observed": readings,
+            "passed": all(value == expected for value in readings.values())}
 
 
 # ---------------------------------------------------------------------------
@@ -321,6 +321,12 @@ def auto_locate(image_path: str, search_text: str, index: int = 0) -> BBox:
 ALLOWED_CHARS = set("0123456789.-,¥$€£₽ ")
 
 
+def require_distinct_paths(paths):
+    existing = [path for path in paths if path.exists()]
+    if len(paths) != len(set(paths)) or any(a.samefile(b) for a, b in combinations(existing, 2)):
+        raise SystemExit("Image, output and report paths must be distinct.")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(
         description="Pixel-perfect text replacement in screenshots by copying existing glyph pixels.",
@@ -337,7 +343,7 @@ def main() -> int:
     )
     ap.add_argument("--image", required=True, help="Input image path")
     ap.add_argument("--from", dest="from_text", required=True, help="Original text")
-    ap.add_argument("--to", dest="to_text", required=True, help="Replacement text (same length)")
+    ap.add_argument("--to", dest="to_text", required=True, help="Replacement text (right-aligned when length changes)")
     ap.add_argument("--out", required=True, help="Output image path")
 
     loc = ap.add_mutually_exclusive_group()
@@ -346,12 +352,13 @@ def main() -> int:
 
     ap.add_argument("--auto-index", type=int, default=0, help="When multiple OCR matches, use the Nth (default: 0)")
     ap.add_argument("--sample", action="append", default=[], help='External character sample: "C:x,y,w,h" (repeatable)')
-    ap.add_argument("--split", choices=["equal", "mask"], default="equal", help="Segmentation strategy (default: equal)")
+    ap.add_argument("--split", choices=["auto", "equal", "mask"], default="auto", help="Prefer ink runs, otherwise equal cells (default: auto)")
     ap.add_argument("--refine-pad", type=int, default=12, help="Bbox refinement padding in pixels (default: 12)")
     ap.add_argument("--refine-thresh", type=float, default=18.0, help="Ink detection threshold (default: 18.0)")
     ap.add_argument("--seg-thresh", type=float, default=18.0, help="Segmentation threshold for --split mask")
     ap.add_argument("--target-pad", type=int, default=2, help="Extra bbox padding after refinement (default: 2)")
     ap.add_argument("--digit-pad-x", type=int, default=0, help="Extra horizontal padding per character cell")
+    ap.add_argument("--verify", action="store_true", help="Require exact saved-image OCR in both Tesseract modes")
     ap.add_argument("--report", default="", help="Save detailed JSON report to file")
     ap.add_argument("--quality", type=int, default=95, help="JPEG output quality 1-100 (default: 95)")
     ap.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -361,12 +368,11 @@ def main() -> int:
     from_text = str(args.from_text)
     to_text = str(args.to_text)
 
-    if len(from_text) != len(to_text):
-        raise SystemExit(
-            f"--from and --to must have the same length.\n"
-            f"  --from \"{from_text}\" ({len(from_text)} chars)\n"
-            f"  --to   \"{to_text}\" ({len(to_text)} chars)"
-        )
+    if not from_text or not to_text:
+        raise SystemExit("Both text arguments must be nonempty.")
+
+    if args.verify and to_text != to_text.strip(" "):
+        raise SystemExit("--verify cannot measure leading or trailing spaces.")
 
     if not (set(from_text).issubset(ALLOWED_CHARS) and set(to_text).issubset(ALLOWED_CHARS)):
         bad = (set(from_text) | set(to_text)) - ALLOWED_CHARS
@@ -381,6 +387,10 @@ def main() -> int:
         raise SystemExit(f"Image not found: {img_path}")
 
     out_path = Path(args.out).expanduser()
+    paths = [img_path.resolve(), out_path.resolve()]
+    if args.report:
+        paths.append(Path(args.report).expanduser().resolve())
+    require_distinct_paths(paths)
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
     img = Image.open(img_path).convert("RGB")
@@ -397,87 +407,109 @@ def main() -> int:
     refined = refine_bbox(a_rgb, approx, pad=args.refine_pad, thresh=args.refine_thresh)
     target = refined.expand(args.target_pad, W, H)
 
+    if min(target.w, target.h) <= 0:
+        raise SystemExit("Empty target box.")
     region = a_rgb[target.y : target.y2, target.x : target.x2, :]
 
     # Segment into character cells
     n = len(from_text)
-    if args.split == "mask":
-        spans = segment_digit_columns(region, n=n, bg_thresh=args.seg_thresh)
-        if not spans:
-            spans = equal_split_spans(target.w, n)
-    else:
+    reflow = n != len(to_text)
+    spans = segment_digit_columns(region, n, args.seg_thresh)
+    if (reflow or args.split == "mask") and not spans:
+        raise SystemExit("Cannot isolate every glyph; adjust the box or --seg-thresh.")
+    if not reflow and (args.split == "equal" or not spans):
         spans = equal_split_spans(target.w, n)
 
-    # Build per-character bboxes in full image coordinates
-    digit_boxes: List[BBox] = []
-    for x0, x1 in spans:
-        xx0 = max(0, target.x + x0 - args.digit_pad_x)
-        xx1 = min(W, target.x + x1 + args.digit_pad_x)
-        digit_boxes.append(BBox(xx0, target.y, xx1 - xx0, target.h).clamp(W, H))
+    if args.digit_pad_x:
+        if reflow or args.digit_pad_x < 0:
+            raise SystemExit("Horizontal cell padding requires equal-length text and nonnegative padding.")
+        spans = [(max(0, lo-args.digit_pad_x), min(target.w, hi+args.digit_pad_x)) for lo, hi in spans]
+        padding_ink = _ink_mask(region, args.seg_thresh)
+        if any(padding_ink[:, lo:hi].any() for (_, hi), (lo, _) in zip(spans, spans[1:]) if lo < hi):
+            raise SystemExit("Horizontal cell padding overlaps neighboring ink.")
 
-    # Capture original patches BEFORE editing
-    patches: List[np.ndarray] = [a_rgb[b.y : b.y2, b.x : b.x2, :].copy() for b in digit_boxes]
+    ink = _ink_mask(region, args.seg_thresh)
+    bg = _median_border_rgb(region)
+    bank = {}
+    digit_bottoms = []
+    digit_boxes = []
+    for ch, (left, right) in zip(from_text, spans):
+        digit_boxes.append(BBox(target.x + left, target.y, right-left, target.h))
+        mask = ink[:, left:right]
+        if ch == " ":
+            continue
+        glyph = extract(region[:, left:right], mask, ch)
+        if ch.isdigit():
+            digit_bottoms.append(glyph.top + glyph.mask.shape[0])
+        bank.setdefault(ch, glyph)
 
-    # Parse external samples
-    sample_map = parse_samples(args.sample)
-    sample_patches: Dict[str, np.ndarray] = {}
-    for d, bb in sample_map.items():
-        bb = bb.clamp(W, H)
-        sample_patches[d] = a_rgb[bb.y : bb.y2, bb.x : bb.x2, :].copy()
+    baseline = int(np.median(digit_bottoms)) if digit_bottoms else refined.y2 - target.y
+    for ch, box in parse_samples(args.sample).items():
+        if ch in bank or ch not in to_text:
+            continue
+        if box != box.clamp(W, H) or min(box.w, box.h) <= 0:
+            raise SystemExit(f"Invalid sample box for {ch!r}.")
+        patch = a_rgb[box.y:box.y2, box.x:box.x2]
+        glyph = extract(patch, _ink_mask(patch, args.seg_thresh), ch)
+        glyph.top = baseline - glyph.mask.shape[0]
+        if ch == "-":
+            glyph.top = (target.h - glyph.mask.shape[0]) // 2
+        bank[ch] = glyph
 
-    # Perform character-by-character swap
+    missing = set(to_text) - bank.keys() - {" "}
+    if missing:
+        raise SystemExit(f"Missing glyphs: {sorted(missing)}. Provide --sample.")
+    planned = []
+    erase = []
+    if reflow:
+        if " " in from_text + to_text:
+            raise SystemExit("Reflow requires visible, separately segmented glyphs.")
+        gaps = [b[0]-a[1] for a, b in zip(spans, spans[1:])]
+        gap = max(1, int(round(np.median(gaps)))) if gaps else 1
+        right = target.x + spans[-1][1]
+        for ch in reversed(to_text):
+            glyph = bank[ch]
+            x = right - glyph.width
+            planned.append((x, glyph))
+            right = x - gap
+        erase = list(range(n))
+    else:
+        for i, (old, new) in enumerate(zip(from_text, to_text)):
+            if old == new:
+                continue
+            erase.append(i)
+            if new != " ":
+                left, right = spans[i]
+                glyph = bank[new]
+                x = target.x + (left + right - glyph.width)//2
+                if x < target.x or x + glyph.width > target.x2:
+                    raise SystemExit("Replacement does not fit the destination.")
+                planned.append((x, glyph))
+
+    left = min([target.x] + [x for x, _ in planned])
+    if left < 0:
+        raise SystemExit("Insufficient space to the left.")
+    output_box = BBox(left, target.y, target.x2-left, target.h)
+    canvas = a_rgb[target.y:target.y2, left:target.x2].copy()
+    occupied = np.linalg.norm(canvas.astype(float)-bg, axis=2) > args.seg_thresh
+    if occupied[:, :target.x-left].any():
+        raise SystemExit("Reflow would overwrite adjacent content.")
+    for i in erase:
+        lo, hi = spans[i]
+        slot = slice(target.x-left+lo, target.x-left+hi)
+        canvas[:, slot][ink[:, lo:hi]] = bg
+        occupied[:, slot] &= ~ink[:, lo:hi]
+    for x, glyph in planned:
+        y = glyph.top
+        if y < 0 or y + glyph.mask.shape[0] > target.h:
+            raise SystemExit("Sample height exceeds the target line.")
+        slot = np.s_[y:y+glyph.mask.shape[0], x-left:x-left+glyph.width]
+        if np.any(occupied[slot] & glyph.mask):
+            raise SystemExit("Replacement overlaps another glyph.")
+        canvas[slot][glyph.mask] = glyph.pixels[glyph.mask]
+        occupied[slot] |= glyph.mask
     b_rgb = a_rgb.copy()
-    for i, (fch, tch) in enumerate(zip(from_text, to_text)):
-        if fch == tch:
-            continue
-
-        # Try to find the target character within the source text
-        src_idx = None
-        for j, c in enumerate(from_text):
-            if c == tch:
-                src_idx = j
-                break
-
-        if src_idx is not None:
-            src_patch = patches[src_idx]
-            dst_box = digit_boxes[i]
-            dst_patch = b_rgb[dst_box.y : dst_box.y2, dst_box.x : dst_box.x2, :].copy()
-
-            if src_patch.shape == dst_patch.shape:
-                new_patch = src_patch
-            else:
-                if src_patch.shape[0] != dst_patch.shape[0] or abs(src_patch.shape[1] - dst_patch.shape[1]) > 6:
-                    raise SystemExit(
-                        f"Patch size mismatch for '{tch}': src {src_patch.shape[1]}x{src_patch.shape[0]} "
-                        f"vs dst {dst_patch.shape[1]}x{dst_patch.shape[0]}.\n"
-                        "Try: tighter --bbox, or --split mask."
-                    )
-                new_patch = blit_glyph(src_patch, dst_patch, thresh=args.seg_thresh)
-
-            b_rgb[dst_box.y : dst_box.y2, dst_box.x : dst_box.x2, :] = new_patch
-            continue
-
-        # Fallback: use external sample
-        if tch in sample_patches:
-            dst_box = digit_boxes[i]
-            sp = sample_patches[tch]
-            dst_patch = b_rgb[dst_box.y : dst_box.y2, dst_box.x : dst_box.x2, :]
-            if sp.shape[0] != dst_patch.shape[0] or sp.shape[1] != dst_patch.shape[1]:
-                if abs(sp.shape[0] - dst_patch.shape[0]) <= 6 and abs(sp.shape[1] - dst_patch.shape[1]) <= 6:
-                    new_patch = blit_glyph(sp, dst_patch.copy(), thresh=args.seg_thresh)
-                    b_rgb[dst_box.y : dst_box.y2, dst_box.x : dst_box.x2, :] = new_patch
-                else:
-                    raise SystemExit(
-                        f"Sample for '{tch}': {sp.shape[1]}x{sp.shape[0]} vs target {dst_patch.shape[1]}x{dst_patch.shape[0]}.\n"
-                        "Provide a sample bbox matching the same font size."
-                    )
-            else:
-                b_rgb[dst_box.y : dst_box.y2, dst_box.x : dst_box.x2, :] = sp
-            continue
-
-        raise SystemExit(
-            f"No source for character '{tch}'. It must appear in --from, or provide --sample '{tch}:x,y,w,h'."
-        )
+    b_rgb[target.y:target.y2, left:target.x2] = canvas
 
     # Save output
     out_suffix = out_path.suffix.lower()
@@ -500,19 +532,24 @@ def main() -> int:
         "refined_bbox": dataclasses.asdict(refined),
         "target_bbox": dataclasses.asdict(target),
         "character_boxes": [dataclasses.asdict(b) for b in digit_boxes],
-        "diff": compute_diff(a_rgb, b_rgb),
+        "diff": compute_diff(a_rgb, np.array(Image.open(out_path).convert("RGB"))),
+        "output_bbox": dataclasses.asdict(output_box),
     }
+
+    if args.verify:
+        report["verification"] = verify_saved(out_path, output_box, to_text)
 
     if args.report:
         rp = Path(args.report).expanduser()
         rp.parent.mkdir(parents=True, exist_ok=True)
+        # A newly created output may now alias the report on this volume.
+        require_distinct_paths(paths)
         rp.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
 
     # Always print summary to stdout
-    diff = report["diff"]
     print(json.dumps(report, ensure_ascii=False, indent=2))
 
-    return 0
+    return int(args.verify and not report["verification"]["passed"])
 
 
 if __name__ == "__main__":

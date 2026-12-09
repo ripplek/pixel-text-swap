@@ -30,3 +30,6 @@ env/
 output-*.jpg
 output-*.png
 *.report.json
+
+# Local image experiments and verification artifacts
+/repair-evidence/

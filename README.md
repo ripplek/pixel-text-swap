@@ -110,7 +110,7 @@ python3 pixel_text_swap.py \
 Required:
   --image PATH          Input image
   --from TEXT            Original text to find/replace
-  --to TEXT              Replacement text (must be same length)
+  --to TEXT              Replacement text (right-aligned when length changes)
   --out PATH             Output image path
 
 Location (one of):
@@ -120,7 +120,8 @@ Location (one of):
 
 Optional:
   --sample "C:x,y,w,h"  External character sample bbox (repeatable)
-  --split equal|mask     Character segmentation: equal (default) or mask-based
+  --split auto|equal|mask  Prefer ink runs by default; equal-cell fallback for equal length
+  --verify               Compare saved-image OCR to --to (PSM 7 and 13); internal spaces count, leading/trailing spaces are rejected
   --refine-pad N         Bbox refinement padding (default: 12)
   --refine-thresh N      Ink detection threshold (default: 18.0)
   --target-pad N         Extra padding after refinement (default: 2)
@@ -159,22 +160,22 @@ Target:          "-330.75"
 The algorithm:
 
 1. **Refine bbox** — Expand the approximate OCR bbox slightly, then tighten it to the actual ink pixels using color difference from the border (background detection)
-2. **Split into cells** — Divide the refined bbox into N equal-width character cells (where N = length of `--from`)
+2. **Split into cells** — Prefer separate ink runs; reflow requires exactly one per source character
 3. **Find source patches** — For each character that differs between `--from` and `--to`:
    - First, look for that character elsewhere in `--from` (e.g., changing `138` → `338`: the `3` already exists at position 2)
    - If not found, use an external `--sample`
-4. **Blit glyph** — Copy the source patch pixels to the target position, aligning by ink centroid to handle ±1px width differences
+4. **Blit glyph** — Erase old ink against the estimated background and copy only masked glyph pixels
 
 ## Supported Characters
 
 `0-9`, `-`, `.`, `,`, `¥`, `$`, `€`, `£`, `₽`, space
 
-The tool works character-by-character, so `--from` and `--to` must have the same length. Characters at matching positions that are identical are skipped automatically.
+Equal-length edits skip unchanged slots. For a length change, the new line is laid out from the original right ink edge using the measured glyph widths and median gap. Use PNG for lossless output.
 
 ## Limitations
 
-- **macOS only** for OCR (the pixel swap itself is cross-platform Python)
-- **Same-length replacement only** — can't change `"99"` to `"100"` (different number of characters)
+- **macOS only** for automatic location (the pixel swap itself is cross-platform Python)
+- **Reflow** requires separately visible glyphs, no spaces, and enough empty space on the left. On noisy JPEGs, adjust both `--refine-thresh` and `--seg-thresh`.
 - **Needs glyph samples** — the target character must exist somewhere in the image
 - **Best with tabular/monospaced digits** — proportional fonts may need `--split mask`
 - **Single-line text only** — doesn't handle line-wrapped text
